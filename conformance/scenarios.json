@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "batching",
+      "description": "Batch size is honored and every batch stays within wire limits.",
+      "input": { "events": 5, "batchSize": 2 },
+      "responses": [{ "status": 202 }, { "status": 202 }, { "status": 202 }],
+      "expectedBatchSizes": [2, 2, 1]
+    },
+    {
+      "id": "retry-429",
+      "description": "A 429 honors Retry-After and retries the same batch with the same key.",
+      "responses": [{ "status": 429, "headers": { "retry-after": "2" } }, { "status": 202 }],
+      "expectedAttempts": 2,
+      "expectedRetryAfterMs": 2000
+    },
+    {
+      "id": "retry-5xx",
+      "description": "A transient server error retries the same batch with the same key.",
+      "responses": [{ "status": 503 }, { "status": 202 }],
+      "expectedAttempts": 2
+    },
+    {
+      "id": "retry-timeout",
+      "description": "A transport timeout retries the same batch with the same key.",
+      "responses": [{ "timeout": true, "timeoutMs": 50 }, { "status": 202 }],
+      "expectedAttempts": 2
+    },
+    {
+      "id": "retry-limit",
+      "description": "Transient failures stop after the fifth attempt and drop the batch.",
+      "responses": [
+        { "status": 503 },
+        { "status": 503 },
+        { "status": 503 },
+        { "status": 503 },
+        { "status": 503 }
+      ],
+      "expectedAttempts": 5
+    },
+    {
+      "id": "opt-out",
+      "description": "Opt-out discards buffered events and prevents further sends.",
+      "expectedAttempts": 0
+    },
+    {
+      "id": "privacy-mode",
+      "description": "The Web SDK stays Zero-ID and never emits cohort identifiers.",
+      "expectedPrivacyMode": "zero_id",
+      "forbidCohortHash": true
+    },
+    {
+      "id": "payload-validity",
+      "description": "Requests use authenticated POSTs and valid batch.v1 payloads.",
+      "responses": [{ "status": 202 }],
+      "expectedMethod": "POST"
+    }
+  ]
+}

@@ -5,9 +5,9 @@ import unittest
 
 from periscopiq import Client
 
-ROOT = pathlib.Path(__file__).resolve().parents[3]
-SCENARIO_PATH = ROOT / "packages" / "conformance" / "scenarios.json"
-SCHEMA_FIXTURE = ROOT / "packages" / "schemas" / "fixtures"
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCENARIO_PATH = ROOT / "conformance" / "scenarios.json"
+SCHEMA_FIXTURE = ROOT / "conformance" / "fixtures"
 
 
 class FixtureClient(Client):

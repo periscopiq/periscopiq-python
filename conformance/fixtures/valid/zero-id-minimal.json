@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "appId": "app_test000000000000000000000000",
+  "env": "production",
+  "sdk": {
+    "name": "@periscopiq/web",
+    "version": "0.1.0"
+  },
+  "privacyMode": "zero_id",
+  "context": {
+    "platform": "web",
+    "osMajor": 14,
+    "deviceClass": "desktop",
+    "appVersion": "1.2.3",
+    "locale": "en-US"
+  },
+  "events": [
+    {
+      "type": "feature",
+      "name": "search",
+      "ts": 1764145200,
+      "params": {
+        "channel": "organic"
+      }
+    }
+  ]
+}

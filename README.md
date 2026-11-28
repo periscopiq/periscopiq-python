@@ -1,17 +1,22 @@
 # PeriscopIQ Python SDK
 
+Python server SDK for [PeriscopIQ](https://docs.periscopiq.com), privacy-first app analytics.
+This SDK sends events in Zero-ID mode only (no end-user identifiers); the optional Anonymous
+Cohort mode is not implemented in this package. Documentation: https://docs.periscopiq.com
+
 Zero-ID server-side event capture for Python 3.10+. The package has no runtime dependencies; it
 uses only Python's standard library. Events stay in a bounded in-memory buffer and are sent in
 background batches.
 
 ## Install
 
+Not yet published to PyPI. Install from source:
+
 ```sh
-pip install periscopiq
+pip install git+https://github.com/periscopiq/periscopiq-python.git
 ```
 
-The PyPI release workflow is disabled until the repository variable
-`PYPI_SDK_PUBLISH_ENABLED` is set and PyPI trusted publishing is configured.
+or from a local checkout: `pip install .`
 
 ## Quickstart
 
@@ -70,5 +75,10 @@ inherited event queue.
 
 ## Tests
 
-From the repository root, run `python3 -m unittest discover -s sdks/python/tests`. The conformance
-tests load `packages/conformance/scenarios.json` and use an in-memory scripted transport.
+Run `PYTHONPATH=src python3 -m unittest discover -s tests` from the repository root. The conformance tests load
+the vendored `conformance/scenarios.json` and `conformance/fixtures/` and use an in-memory
+scripted transport.
+
+## License
+
+MIT. Copyright (c) 2026 PeriscopIQ. See [LICENSE](LICENSE).

@@ -19,6 +19,11 @@ classifiers = [
   "Topic :: Internet :: WWW/HTTP",
 ]
 
+[project.urls]
+Homepage = "https://github.com/periscopiq/periscopiq-python"
+Repository = "https://github.com/periscopiq/periscopiq-python"
+Issues = "https://github.com/periscopiq/periscopiq-python/issues"
+
 [tool.setuptools]
 package-dir = { "" = "src" }
 

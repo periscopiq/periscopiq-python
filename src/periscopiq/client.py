@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 VERSION = "0.1.0"
 _APP_ID = re.compile(r"^app_[A-Za-z0-9_-]{8,64}$")
@@ -28,7 +29,9 @@ _SEMVER = re.compile(
 _NAME = re.compile(r"^[a-z][a-z0-9_.]{0,63}$")
 _PARAM_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,31}$")
 _UNIT = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
-_LOCALE = re.compile(r"^[a-z]{2,3}(?:-[A-Za-z]{2,4}){0,3}$")
+_LANGUAGE = re.compile(r"^[A-Za-z]{2,3}$")
+_SCRIPT = re.compile(r"^[A-Za-z]{4}$")
+_REGION = re.compile(r"^[A-Za-z]{2}$")
 _MAX_EVENTS = 100
 _MAX_BATCH_BYTES = 64 * 1024
 _MAX_ATTEMPTS = 5
@@ -120,6 +123,7 @@ class Client:
             )
         self._validate_options(options)
         self._options = options
+        self._locale = self._normalize_locale(options.locale)
         self._events: list[_WireEvent] = []
         self._condition = threading.Condition()
         self._flush_requested = False
@@ -142,16 +146,30 @@ class Client:
             raise ValueError("invalid app_id")
         if not isinstance(options.ingest_key, str) or not options.ingest_key:
             raise ValueError("ingest_key required")
+        if any(not 0x21 <= ord(character) <= 0x7E for character in options.ingest_key):
+            raise ValueError("invalid ingest_key")
         if not isinstance(options.app_version, str) or not _SEMVER.fullmatch(options.app_version):
             raise ValueError("invalid app_version")
         if not isinstance(options.endpoint, str):
             raise ValueError("invalid endpoint")
-        request = urllib.request.Request(options.endpoint)
-        if (
-            request.type != "https"
-            or not request.full_url.startswith("https://")
-            or "@" in request.host
-        ):
+        try:
+            endpoint = urlsplit(options.endpoint)
+            endpoint.port
+            valid_endpoint = (
+                endpoint.scheme == "https"
+                and bool(endpoint.hostname)
+                and not endpoint.netloc.endswith(":")
+                and endpoint.username is None
+                and endpoint.password is None
+                and not endpoint.fragment
+                and not any(
+                    character.isspace() or ord(character) < 32
+                    for character in options.endpoint
+                )
+            )
+        except ValueError:
+            valid_endpoint = False
+        if not valid_endpoint:
             raise ValueError("invalid endpoint")
         if options.environment not in ("production", "testflight", "debug"):
             raise ValueError("invalid environment")
@@ -167,8 +185,9 @@ class Client:
             or not 0 <= options.os_major <= 999
         ):
             raise ValueError("invalid os_major")
-        if not isinstance(options.locale, str) or not _LOCALE.fullmatch(options.locale):
+        if not isinstance(options.locale, str):
             raise ValueError("invalid locale")
+        Client._normalize_locale(options.locale)
         if not isinstance(options.device_class, str) or options.device_class not in (
             "phone",
             "tablet",
@@ -181,6 +200,25 @@ class Client:
             raise ValueError("invalid device_class")
         if not isinstance(options.debug, bool):
             raise ValueError("invalid debug")
+
+    @staticmethod
+    def _normalize_locale(locale: str) -> str:
+        if locale == "und":
+            return locale
+        parts = locale.replace("_", "-").split("-")
+        if not parts or not _LANGUAGE.fullmatch(parts[0]):
+            raise ValueError("invalid locale")
+        normalized = [parts[0].lower()]
+        index = 1
+        if index < len(parts) and _SCRIPT.fullmatch(parts[index]):
+            normalized.append(parts[index].title())
+            index += 1
+        if index < len(parts) and _REGION.fullmatch(parts[index]):
+            normalized.append(parts[index].upper())
+            index += 1
+        if index != len(parts):
+            raise ValueError("invalid locale")
+        return "-".join(normalized)
 
     def view(self, name: str, options: EventOptions | None = None) -> None:
         self._enqueue("view", name, options)
@@ -310,10 +348,7 @@ class Client:
                     not isinstance(key, str)
                     or not _PARAM_KEY.fullmatch(key)
                     or key.strip() != key
-                    or (
-                        isinstance(item, str)
-                        and len(item.encode("utf-16-le", errors="surrogatepass")) // 2 > 100
-                    )
+                    or (isinstance(item, str) and not self._valid_param_string(item))
                     or (
                         isinstance(item, (int, float))
                         and not isinstance(item, bool)
@@ -355,6 +390,13 @@ class Client:
             and abs(value) <= 1e12
             and (not value.is_integer() or abs(value) < 2**24)
         )
+
+    @staticmethod
+    def _valid_param_string(value: str) -> bool:
+        try:
+            return len(value.encode("utf-16-le")) // 2 <= 100
+        except UnicodeEncodeError:
+            return False
 
     def _send_loop(self) -> None:
         while True:
@@ -427,7 +469,7 @@ class Client:
                 "osMajor": self._options.os_major,
                 "deviceClass": self._options.device_class,
                 "appVersion": self._options.app_version,
-                "locale": self._options.locale,
+                "locale": self._locale,
             },
             "events": [item.as_dict() for item in events],
         }
@@ -512,7 +554,10 @@ class Client:
 
     def _diagnostic(self, message: str) -> None:
         if self._options.debug:
-            print(f"[PeriscopIQ] {message}")
+            try:
+                print(f"[PeriscopIQ] {message}")
+            except (OSError, ValueError):
+                pass
 
 
 def create_client(**options: Any) -> Client:

@@ -10,6 +10,19 @@ background batches.
 
 This server SDK stores nothing on an end-user device and sends no end-user identifier by default.
 
+## Privacy-label draft (pending legal review)
+
+These are draft disclosures, not legal advice or approved store submissions. They describe this
+SDK's Zero-ID payload only; app publishers must assess all data practices in their own app.
+
+- Apple App Privacy: Product Interaction and Diagnostics; Not Linked to You; Not used for tracking.
+- Google Play Data safety: App interactions and diagnostics; not shared; no identifiers.
+
+The SDK does not read, send, or derive information from IP addresses. Its optional `locale`
+setting is normalized as language, optional script, and optional two-letter region (for example,
+`zh-Hant-TW`). It defaults to `und`; when no region is supplied, the ingestion service can use
+Cloudflare `cf.country`.
+
 ## Install
 
 Not yet published to PyPI. Install from source:
@@ -25,6 +38,8 @@ or from a local checkout: `pip install .`
 Keep the server ingest key in server-side secret management. Replace placeholders with values
 created for your app; never put the key in browser/mobile code or logs.
 
+The code snippets in this README are drafts pending legal review.
+
 ```python
 from periscopiq import create_client
 
@@ -34,7 +49,7 @@ analytics = create_client(
     app_version="1.0.0",
 )
 
-analytics.event("job_completed", options=None)
+analytics.event("job_completed")
 analytics.value("job_duration", 2.5)
 analytics.flush()
 analytics.shutdown()

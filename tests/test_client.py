@@ -39,19 +39,47 @@ OPTIONS = {
 
 
 class ClientTests(unittest.TestCase):
-    def test_locale_defaults_to_und_and_can_be_supplied(self):
+    def test_locale_defaults_to_und_and_normalizes_language_script_and_region(self):
         default_client = ScriptedClient(**OPTIONS)
         default_client.event("default_locale")
         default_client.shutdown()
         default_payload = json.loads(default_client.requests[0][0])
 
-        localized_client = ScriptedClient(locale="fr-CA", **OPTIONS)
+        localized_client = ScriptedClient(locale="ZH_hant_tw", **OPTIONS)
         localized_client.event("supplied_locale")
         localized_client.shutdown()
         localized_payload = json.loads(localized_client.requests[0][0])
 
         self.assertEqual(default_payload["context"]["locale"], "und")
-        self.assertEqual(localized_payload["context"]["locale"], "fr-CA")
+        self.assertEqual(localized_payload["context"]["locale"], "zh-Hant-TW")
+
+    def test_locale_rejects_non_region_subtags(self):
+        with self.assertRaisesRegex(ValueError, "invalid locale"):
+            Client(locale="en-US-u-ca-gregory", **OPTIONS)
+
+    def test_endpoint_requires_a_valid_https_authority_without_credentials_or_fragment(self):
+        invalid_endpoints = (
+            "http://ingest.example.test/v1",
+            "https://",
+            "https:///v1",
+            "https://ingest.example.test:bad/v1",
+            "https://ingest.example.test:/v1",
+            "https://user@ingest.example.test/v1",
+            "https://ingest.example.test/v1#fragment",
+            "https://ingest.example.test/v1\n",
+        )
+        for endpoint in invalid_endpoints:
+            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(
+                ValueError, "invalid endpoint"
+            ):
+                Client(**{**OPTIONS, "endpoint": endpoint})
+
+    def test_ingest_key_rejects_non_header_characters(self):
+        for ingest_key in ("bad key", "key\r\nInjected: true", "café"):
+            with self.subTest(ingest_key=ingest_key), self.assertRaisesRegex(
+                ValueError, "invalid ingest_key"
+            ):
+                Client(**{**OPTIONS, "ingest_key": ingest_key})
 
     def test_shutdown_sends_valid_server_zero_id_envelope(self):
         client = ScriptedClient(**OPTIONS)
@@ -117,10 +145,17 @@ class ClientTests(unittest.TestCase):
         client = ScriptedClient(**OPTIONS)
         client.event("valid_utf16", EventOptions(params={"value": "😀" * 50}))
         client.event("too_long_utf16", EventOptions(params={"value": "😀" * 51}))
+        client.event("invalid_unicode", EventOptions(params={"value": "\ud800"}))
         client.shutdown()
 
         payload = json.loads(client.requests[0][0])
         self.assertEqual([event["name"] for event in payload["events"]], ["valid_utf16"])
+
+    def test_debug_diagnostics_do_not_raise_if_stdout_is_unavailable(self):
+        client = Client(**OPTIONS, debug=True)
+        with patch("builtins.print", side_effect=OSError("stdout closed")):
+            client.event("Invalid.Name")
+        client.shutdown(timeout=1)
 
     def test_retry_after_is_capped_at_one_minute(self):
         self.assertEqual(Client._retry_after({"Retry-After": "86400"}), 60)

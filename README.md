@@ -8,6 +8,8 @@ Zero-ID server-side event capture for Python 3.10+. The package has no runtime d
 uses only Python's standard library. Events stay in a bounded in-memory buffer and are sent in
 background batches.
 
+This server SDK stores nothing on an end-user device and sends no end-user identifier by default.
+
 ## Install
 
 Not yet published to PyPI. Install from source:

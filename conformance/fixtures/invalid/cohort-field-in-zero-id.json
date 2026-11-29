@@ -1,0 +1,37 @@
+{
+  "v": 1,
+  "appId": "app_test000000000000000000000000",
+  "env": "production",
+  "sdk": {
+    "name": "@periscopiq/web",
+    "version": "0.1.0"
+  },
+  "privacyMode": "zero_id",
+  "context": {
+    "platform": "web",
+    "osMajor": 14,
+    "deviceClass": "desktop",
+    "appVersion": "1.2.3",
+    "locale": "en-US"
+  },
+  "events": [
+    {
+      "type": "view",
+      "name": "checkout",
+      "ts": 1764145200,
+      "params": {
+        "source": "email",
+        "price": 42,
+        "success": true
+      },
+      "cohortHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "type": "value",
+      "name": "session",
+      "ts": 1764145200,
+      "value": 3.5,
+      "unit": "usd"
+    }
+  ]
+}

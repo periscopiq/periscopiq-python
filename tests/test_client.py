@@ -39,6 +39,20 @@ OPTIONS = {
 
 
 class ClientTests(unittest.TestCase):
+    def test_locale_defaults_to_und_and_can_be_supplied(self):
+        default_client = ScriptedClient(**OPTIONS)
+        default_client.event("default_locale")
+        default_client.shutdown()
+        default_payload = json.loads(default_client.requests[0][0])
+
+        localized_client = ScriptedClient(locale="fr-CA", **OPTIONS)
+        localized_client.event("supplied_locale")
+        localized_client.shutdown()
+        localized_payload = json.loads(localized_client.requests[0][0])
+
+        self.assertEqual(default_payload["context"]["locale"], "und")
+        self.assertEqual(localized_payload["context"]["locale"], "fr-CA")
+
     def test_shutdown_sends_valid_server_zero_id_envelope(self):
         client = ScriptedClient(**OPTIONS)
         client.event("job_completed", EventOptions(params={"queue": "email"}))

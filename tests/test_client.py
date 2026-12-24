@@ -5,6 +5,7 @@ import threading
 import time
 import urllib.error
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from periscopiq import Client, EventOptions
@@ -157,8 +158,33 @@ class ClientTests(unittest.TestCase):
             client.event("Invalid.Name")
         client.shutdown(timeout=1)
 
-    def test_retry_after_is_capped_at_one_minute(self):
-        self.assertEqual(Client._retry_after({"Retry-After": "86400"}), 60)
+    def test_retry_after_caps_at_one_day_and_validates_headers(self):
+        base = datetime(2098, 12, 30, 0, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(Client._retry_after({"Retry-After": " 3600 "}, base), 3600.0)
+        self.assertEqual(Client._retry_after({"retry-after": "172800"}, base), 86_400.0)
+        self.assertEqual(Client._retry_after({"Retry-After": "9" * 90}, base), 86_400.0)
+        self.assertEqual(Client._retry_after({"Retry-After": "0"}, base), 0.0)
+        self.assertIsNone(Client._retry_after({"Retry-After": "-1"}, base))
+        self.assertIsNone(Client._retry_after({"Retry-After": ""}, base))
+        self.assertIsNone(Client._retry_after({"Retry-After": "nonsense"}, base))
+        self.assertEqual(
+            Client._retry_after({"Retry-After": "Tue, 30 Dec 2098 01:00:00 GMT"}, base),
+            3600.0,
+        )
+        self.assertEqual(
+            Client._retry_after({"Retry-After": "Thu, 01 Jan 2099 00:00:00 GMT"}, base),
+            86_400.0,
+        )
+        self.assertEqual(
+            Client._retry_after({"Retry-After": "Mon, 29 Dec 2098 23:00:00 GMT"}, base),
+            0.0,
+        )
+        self.assertIsNone(
+            Client._retry_after({"Retry-After": "Tue, 30 Dec 2098 01:00:00 GMT extra"}, base)
+        )
+        self.assertIsNone(
+            Client._retry_after({"Retry-After": "Mon, 30 Dec 2098 01:00:00 GMT"}, base)
+        )
 
     def test_redirects_are_not_followed_and_http_errors_are_closed(self):
         client = Client(**OPTIONS, debug=True)
@@ -233,6 +259,270 @@ class ClientTests(unittest.TestCase):
         _, status = os.waitpid(pid, 0)
         client.shutdown(timeout=1)
         self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+
+
+class ClockedClient(Client):
+    def __init__(self, handler, **options):
+        self.requests = []
+        self.delays = []
+        self._handler = handler
+        self.mono = 0.0
+        self.wall = datetime(2098, 12, 30, 0, 0, 0, tzinfo=timezone.utc)
+        super().__init__(**options)
+
+    def _monotonic(self):
+        return self.mono
+
+    def _wall_now(self):
+        return self.wall
+
+    def _post(self, body, idempotency_key):
+        self.requests.append((body, idempotency_key, self.mono))
+        return self._handler(len(self.requests))
+
+    @staticmethod
+    def _retry_delay(attempt):
+        return 0.0
+
+    def _sleep(self, delay):
+        self.delays.append(delay)
+
+
+class TransitionTests(unittest.TestCase):
+    def test_transition_event_shape_and_zero_id(self):
+        client = ScriptedClient(**OPTIONS)
+        client.transition(
+            "onboarding",
+            "signup",
+            "welcome",
+            EventOptions(params={"source": "email"}, step_index=2),
+        )
+        client.shutdown()
+
+        self.assertEqual(len(client.requests), 1)
+        payload = json.loads(client.requests[0][0])
+        self.assertEqual(payload["privacyMode"], "zero_id")
+        events = payload["events"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(
+            events[0],
+            {
+                "type": "transition",
+                "ts": events[0]["ts"],
+                "flow": "onboarding",
+                "from": "signup",
+                "to": "welcome",
+                "stepIndex": 2,
+                "params": {"source": "email"},
+            },
+        )
+        self.assertNotIn("cohortHash", events[0])
+        self.assertNotIn("name", events[0])
+
+    def test_malformed_transition_events_are_dropped(self):
+        client = ScriptedClient(**OPTIONS)
+        client.transition("Bad Flow!", "signup", "welcome")
+        client.transition("onboarding", "Bad Stage!", "welcome")
+        client.transition("onboarding", "signup", "Bad To!")
+        client.transition("onboarding", "app.launch", "welcome")
+        client.transition("onboarding", "signup", "app.launch")
+        client.transition(
+            "onboarding", "signup", "welcome", EventOptions(step_index=0)
+        )
+        client.transition(
+            "onboarding", "signup", "welcome", EventOptions(step_index=21)
+        )
+        client.transition(
+            "onboarding",
+            "signup",
+            "welcome",
+            EventOptions(params={"a": "1", "b": "2", "c": "3"}),
+        )
+        client.transition(
+            "onboarding",
+            "signup",
+            "welcome",
+            EventOptions(params={" bad": "1"}),
+        )
+        client.transition(
+            "onboarding",
+            "signup",
+            "welcome",
+            EventOptions(params={"value": "\ud800"}),
+        )
+        client.transition(
+            "onboarding", "signup", "welcome", EventOptions(step_index=1)
+        )
+        client.shutdown()
+
+        payload = json.loads(client.requests[0][0])
+        self.assertEqual([e["flow"] for e in payload["events"]], ["onboarding"])
+        self.assertEqual(payload["events"][0]["stepIndex"], 1)
+
+    def test_step_index_is_rejected_on_other_event_types(self):
+        client = ScriptedClient(**OPTIONS)
+        client.event("bad_step_index", EventOptions(step_index=1))
+        client.event("good_event")
+        client.shutdown()
+
+        payload = json.loads(client.requests[0][0])
+        self.assertEqual([e["name"] for e in payload["events"]], ["good_event"])
+
+
+class RetryAfterTests(unittest.TestCase):
+    def _verify_parked_window(self, header, duration, fail_before):
+        def handler(n):
+            if n < fail_before:
+                return 500, {}
+            if n == fail_before:
+                return 429, {"Retry-After": header}
+            return 202, {}
+
+        client = ClockedClient(handler, batch_size=3, **OPTIONS)
+        try:
+            client.event("first")
+            client.flush(timeout=1)
+            self.assertEqual(len(client.requests), fail_before)
+            client.event("second")
+            client.wall = datetime(2099, 1, 5, 0, 0, 0, tzinfo=timezone.utc)
+            client.flush(timeout=1)
+            self.assertEqual(len(client.requests), fail_before)
+            client.mono = duration - 0.001
+            client.flush(timeout=1)
+            self.assertEqual(len(client.requests), fail_before)
+            client.mono = duration
+            client.flush(timeout=1)
+            self.assertEqual(len(client.requests), fail_before + 2)
+            first_body, first_key, _ = client.requests[0]
+            self.assertIn('"name":"first"', first_body)
+            for body, key, _ in client.requests[: fail_before + 1]:
+                self.assertEqual(body, first_body)
+                self.assertEqual(key, first_key)
+            second_body, second_key, second_at = client.requests[-1]
+            self.assertEqual(second_at, duration)
+            self.assertNotEqual(first_key, second_key)
+            self.assertIn('"name":"second"', second_body)
+            self.assertNotIn('"name":"first"', second_body)
+        finally:
+            client.shutdown(timeout=1)
+
+    def test_long_retry_after_parks_batch_across_seconds_and_http_dates(self):
+        for attempt in (1, 4):
+            with self.subTest(attempt=attempt, kind="seconds"):
+                self._verify_parked_window(" 3600 ", 3600.0, attempt)
+            with self.subTest(attempt=attempt, kind="date"):
+                self._verify_parked_window(
+                    "Tue, 30 Dec 2098 01:00:00 GMT", 3600.0, attempt
+                )
+
+    def test_final_attempt_429_drops_batch_and_blocks_next_until_deadline(self):
+        for header, duration in (("3600", 3600.0), ("2", 2.0)):
+            with self.subTest(header=header):
+                def handler(n):
+                    if n < 5:
+                        return 500, {}
+                    if n == 5:
+                        return 429, {"Retry-After": header}
+                    return 202, {}
+
+                client = ClockedClient(handler, batch_size=3, **OPTIONS)
+                try:
+                    client.event("first")
+                    client.flush(timeout=1)
+                    self.assertEqual(len(client.requests), 5)
+                    client.event("second")
+                    client.flush(timeout=1)
+                    self.assertEqual(len(client.requests), 5)
+                    client.mono = duration - 0.001
+                    client.flush(timeout=1)
+                    self.assertEqual(len(client.requests), 5)
+                    client.mono = duration
+                    client.flush(timeout=1)
+                    self.assertEqual(len(client.requests), 6)
+                    first_body, first_key, _ = client.requests[0]
+                    self.assertTrue(
+                        all(
+                            body == first_body and key == first_key
+                            for body, key, _ in client.requests[:5]
+                        )
+                    )
+                    second_body, second_key, second_at = client.requests[-1]
+                    self.assertEqual(second_at, duration)
+                    self.assertNotEqual(first_key, second_key)
+                    self.assertIn('"name":"second"', second_body)
+                    self.assertNotIn('"name":"first"', second_body)
+                finally:
+                    client.shutdown(timeout=1)
+
+    def test_repeated_long_429_caps_at_five_attempts_then_advances(self):
+        client = ClockedClient(
+            lambda n: (429, {"Retry-After": "3600"}) if n <= 5 else (202, {}),
+            batch_size=3,
+            **OPTIONS,
+        )
+        try:
+            client.event("first")
+            client.flush(timeout=1)
+            client.event("second")
+            for step in range(1, 5):
+                client.mono = step * 3600.0
+                client.flush(timeout=1)
+            self.assertEqual(len(client.requests), 5)
+            self.assertEqual(len({key for _, key, _ in client.requests}), 1)
+            client.mono = 5 * 3600.0 - 0.001
+            client.flush(timeout=1)
+            self.assertEqual(len(client.requests), 5)
+            client.mono = 5 * 3600.0
+            client.flush(timeout=1)
+            self.assertEqual(len(client.requests), 6)
+            self.assertIn('"name":"second"', client.requests[-1][0])
+            self.assertNotEqual(client.requests[0][1], client.requests[-1][1])
+        finally:
+            client.shutdown(timeout=1)
+
+    def test_opt_out_clears_parked_and_deadline_only_rate_limits(self):
+        for fail_before in (1, 5):
+            with self.subTest(fail_before=fail_before):
+                def handler(n):
+                    if n < fail_before:
+                        return 500, {}
+                    if n == fail_before:
+                        return 429, {"Retry-After": "3600"}
+                    return 202, {}
+
+                client = ClockedClient(handler, batch_size=3, **OPTIONS)
+                try:
+                    client.event("old_front")
+                    client.flush(timeout=1)
+                    self.assertEqual(len(client.requests), fail_before)
+                    client.event("old_tail")
+                    client.opt_out()
+                    client.opt_in()
+                    client.event("fresh")
+                    client.flush(timeout=1)
+                    self.assertEqual(len(client.requests), fail_before + 1)
+                    last_body, last_key, last_at = client.requests[-1]
+                    self.assertEqual(last_at, 0.0)
+                    self.assertNotEqual(client.requests[0][1], last_key)
+                    self.assertIn('"name":"fresh"', last_body)
+                    self.assertNotIn("old_tail", last_body)
+                finally:
+                    client.shutdown(timeout=1)
+
+    def test_shutdown_during_rate_limit_exits_promptly_without_sending_early(self):
+        client = ClockedClient(
+            lambda n: (429, {"Retry-After": "3600"}) if n == 1 else (202, {}),
+            batch_size=3,
+            **OPTIONS,
+        )
+        client.event("parked")
+        client.flush(timeout=1)
+        client.event("queued")
+        start = time.monotonic()
+        client.shutdown(timeout=1)
+        self.assertLess(time.monotonic() - start, 0.5)
+        self.assertEqual(len(client.requests), 1)
+        self.assertFalse(client._worker.is_alive())
 
 
 if __name__ == "__main__":

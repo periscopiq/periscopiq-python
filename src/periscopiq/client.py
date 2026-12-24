@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import atexit
-import email.utils
 import json
 import math
 import os
@@ -27,16 +26,40 @@ _SEMVER = re.compile(
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
 _NAME = re.compile(r"^[a-z][a-z0-9_.]{0,63}$")
+_FLOW = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 _PARAM_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,31}$")
 _UNIT = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 _LANGUAGE = re.compile(r"^[A-Za-z]{2,3}$")
 _SCRIPT = re.compile(r"^[A-Za-z]{4}$")
 _REGION = re.compile(r"^[A-Za-z]{2}$")
 _MAX_EVENTS = 100
+_MAX_TRANSITION_PARAMS = 2
+_MAX_STEP_INDEX = 20
 _MAX_BATCH_BYTES = 64 * 1024
 _MAX_ATTEMPTS = 5
-_MAX_RETRY_AFTER = 60.0
+_MAX_RETRY_AFTER = 86_400.0
+_MAX_INLINE_WAIT = 30.0
 _SHUTDOWN_TIMEOUT = 10.0
+_IMF_FIXDATE = re.compile(
+    r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) "
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+    r"(\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$"
+)
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = {
+    "Jan": 1,
+    "Feb": 2,
+    "Mar": 3,
+    "Apr": 4,
+    "May": 5,
+    "Jun": 6,
+    "Jul": 7,
+    "Aug": 8,
+    "Sep": 9,
+    "Oct": 10,
+    "Nov": 11,
+    "Dec": 12,
+}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -66,6 +89,7 @@ class EventOptions:
     ts: int | None = None
     params: Mapping[str, str | int | float | bool] | None = None
     unit: str | None = None
+    step_index: int | None = None
 
 
 @dataclass
@@ -76,9 +100,21 @@ class _WireEvent:
     params: Mapping[str, str | int | float | bool] | None = None
     value: int | float | None = None
     unit: str | None = None
+    flow: str | None = None
+    from_: str | None = None
+    to: str | None = None
+    step_index: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        result: dict[str, Any] = {"type": self.type, "name": self.name, "ts": self.ts}
+        result: dict[str, Any] = {"type": self.type, "ts": self.ts}
+        if self.type == "transition":
+            result["flow"] = self.flow
+            result["from"] = self.from_
+            result["to"] = self.to
+            if self.step_index is not None:
+                result["stepIndex"] = self.step_index
+        else:
+            result["name"] = self.name
         if self.params is not None:
             result["params"] = dict(self.params)
         if self.value is not None:
@@ -125,6 +161,8 @@ class Client:
         self._options = options
         self._locale = self._normalize_locale(options.locale)
         self._events: list[_WireEvent] = []
+        self._parked_batch: tuple[str, str, int] | None = None
+        self._rate_limit_until: float | None = None
         self._condition = threading.Condition()
         self._flush_requested = False
         self._in_flight = False
@@ -237,10 +275,95 @@ class Client:
             return
         self._enqueue("value", name, options, value=value)
 
+    def transition(
+        self,
+        flow: str,
+        from_: str,
+        to: str,
+        options: EventOptions | None = None,
+    ) -> None:
+        """Record an aggregate-only stage→stage edge inside one named flow."""
+        if options is None:
+            options = EventOptions()
+        if not isinstance(options, EventOptions):
+            self._diagnostic("bad event option")
+            return
+        if not isinstance(flow, str) or not _FLOW.fullmatch(flow):
+            self._diagnostic("bad flow name")
+            return
+        if (
+            not isinstance(from_, str)
+            or not _NAME.fullmatch(from_)
+            or from_.startswith("app.")
+        ):
+            self._diagnostic("bad stage")
+            return
+        if (
+            not isinstance(to, str)
+            or not _NAME.fullmatch(to)
+            or to.startswith("app.")
+        ):
+            self._diagnostic("bad stage")
+            return
+        step_index = options.step_index
+        if step_index is not None and (
+            isinstance(step_index, bool)
+            or not isinstance(step_index, int)
+            or not 1 <= step_index <= _MAX_STEP_INDEX
+        ):
+            self._diagnostic("bad stepIndex")
+            return
+        ts = options.ts
+        if ts is None:
+            ts = int(time.time()) // 60 * 60
+        if isinstance(ts, bool) or not isinstance(ts, int) or not 0 <= ts <= 253402300799 or ts % 60:
+            self._diagnostic("bad ts")
+            return
+        if options.params is not None:
+            if not isinstance(options.params, Mapping) or len(options.params) > _MAX_TRANSITION_PARAMS:
+                self._diagnostic("bad params")
+                return
+            params = dict(options.params)
+            for key, item in params.items():
+                if (
+                    not isinstance(key, str)
+                    or not _PARAM_KEY.fullmatch(key)
+                    or key.strip() != key
+                    or (isinstance(item, str) and not self._valid_param_string(item))
+                    or (
+                        isinstance(item, (int, float))
+                        and not isinstance(item, bool)
+                        and not self._valid_number(item)
+                    )
+                    or not isinstance(item, (str, int, float, bool))
+                ):
+                    self._diagnostic("bad params")
+                    return
+        else:
+            params = None
+        if options.unit is not None:
+            self._diagnostic("bad unit")
+            return
+        wire_event = _WireEvent(
+            "transition", "", ts, params, None, None, flow, from_, to, step_index
+        )
+        with self._condition:
+            if self._stopped or self._closing:
+                return
+            self._events.append(wire_event)
+            queue_limit = self._options.batch_size * (9 if self._parked_batch is not None else 10)
+            if len(self._events) > queue_limit:
+                del self._events[: len(self._events) - queue_limit]
+                self._diagnostic("oldest events dropped")
+            if len(self._events) >= self._options.batch_size and not self._is_rate_limited_locked():
+                self._condition.notify_all()
+
     def opt_out(self) -> None:
         with self._condition:
             self._stopped = True
             self._events.clear()
+            self._parked_batch = None
+            self._rate_limit_until = None
             self._condition.notify_all()
 
     def opt_in(self) -> None:
@@ -254,12 +377,19 @@ class Client:
         with self._condition:
             if self._options.debug:
                 return
+            if self._is_rate_limited_locked() and not self._in_flight:
+                return
             self._flush_requested = True
             self._condition.notify_all()
-            while self._events or self._in_flight:
+            while self._parked_batch is not None or self._events or self._in_flight:
+                if self._is_rate_limited_locked() and not self._in_flight:
+                    self._flush_requested = False
+                    return
                 remaining = self._remaining(deadline)
                 if remaining is not None and remaining <= 0:
                     self._events.clear()
+                    self._parked_batch = None
+                    self._rate_limit_until = None
                     self._abort_send = True
                     self._condition.notify_all()
                     self._diagnostic("flush deadline reached; pending events dropped")
@@ -278,6 +408,8 @@ class Client:
         with self._condition:
             if self._worker.is_alive():
                 self._events.clear()
+                self._parked_batch = None
+                self._rate_limit_until = None
                 self._abort_send = True
                 self._condition.notify_all()
                 self._diagnostic("shutdown deadline reached; pending events dropped")
@@ -289,6 +421,8 @@ class Client:
 
     def _after_fork_child(self) -> None:
         self._events = []
+        self._parked_batch = None
+        self._rate_limit_until = None
         self._condition = threading.Condition()
         self._flush_requested = False
         self._in_flight = False
@@ -298,6 +432,20 @@ class Client:
         self._abort_send = False
         self._worker = threading.Thread(target=self._send_loop, name="periscopiq-sender", daemon=True)
         self._worker.start()
+
+    def _monotonic(self) -> float:
+        return time.monotonic()
+
+    def _wall_now(self) -> datetime:
+        return datetime.now(timezone.utc)
+
+    def _is_rate_limited_locked(self) -> bool:
+        if self._rate_limit_until is None:
+            return False
+        if self._monotonic() >= self._rate_limit_until:
+            self._rate_limit_until = None
+            return False
+        return True
 
     @staticmethod
     def _make_deadline(timeout: float | None) -> float | None:
@@ -360,6 +508,9 @@ class Client:
                     return
         else:
             params = None
+        if options.step_index is not None and event_type != "transition":
+            self._diagnostic("bad stepIndex")
+            return
         if options.unit is not None and (
             not isinstance(options.unit, str)
             or event_type != "value"
@@ -372,11 +523,11 @@ class Client:
             if self._stopped or self._closing:
                 return
             self._events.append(wire_event)
-            queue_limit = self._options.batch_size * 10
+            queue_limit = self._options.batch_size * (9 if self._parked_batch is not None else 10)
             if len(self._events) > queue_limit:
                 del self._events[: len(self._events) - queue_limit]
                 self._diagnostic("oldest events dropped")
-            if len(self._events) >= self._options.batch_size:
+            if len(self._events) >= self._options.batch_size and not self._is_rate_limited_locked():
                 self._condition.notify_all()
 
     @staticmethod
@@ -404,34 +555,77 @@ class Client:
                 with self._condition:
                     while self._stopped and not self._closing:
                         self._events.clear()
+                        self._parked_batch = None
+                        self._rate_limit_until = None
                         self._flush_requested = False
                         self._condition.notify_all()
                         self._condition.wait()
-                    while not self._closing and not self._stopped and (
-                        not self._events
-                        or (
-                            len(self._events) < self._options.batch_size
-                            and not self._flush_requested
+                    while not self._closing and not self._stopped and self._is_rate_limited_locked():
+                        if self._flush_requested:
+                            self._flush_requested = False
+                            self._condition.notify_all()
+                        remaining_wait = (self._rate_limit_until or 0.0) - self._monotonic()
+                        if remaining_wait > 0:
+                            self._condition.wait(timeout=remaining_wait)
+                    if self._closing and self._is_rate_limited_locked():
+                        self._parked_batch = None
+                        self._events.clear()
+                        self._rate_limit_until = None
+                        self._flush_requested = False
+                        self._condition.notify_all()
+                        return
+                    while (
+                        not self._closing
+                        and not self._stopped
+                        and not self._is_rate_limited_locked()
+                        and self._parked_batch is None
+                        and (
+                            not self._events
+                            or (
+                                len(self._events) < self._options.batch_size
+                                and not self._flush_requested
+                            )
                         )
                     ):
-                        if self._flush_requested and not self._events:
+                        if self._flush_requested and not self._events and self._parked_batch is None:
                             self._flush_requested = False
                             self._condition.notify_all()
                         self._condition.wait()
-                    if self._closing and not self._events:
+                    if self._closing and (
+                        self._stopped
+                        or self._is_rate_limited_locked()
+                        or (self._parked_batch is None and not self._events)
+                    ):
+                        if self._stopped or self._is_rate_limited_locked():
+                            self._events.clear()
+                            self._parked_batch = None
+                            self._rate_limit_until = None
+                            self._flush_requested = False
                         self._condition.notify_all()
                         return
-                    if self._stopped or self._options.debug:
+                    if self._stopped or self._is_rate_limited_locked():
+                        continue
+                    if self._options.debug:
                         self._events.clear()
+                        self._parked_batch = None
+                        self._rate_limit_until = None
                         self._flush_requested = False
                         self._condition.notify_all()
                         continue
-                    batch = self._make_batch()
-                    self._events[: len(batch[0])] = []
-                    body = batch[1]
+                    if self._parked_batch is not None:
+                        body, idempotency_key, attempts_used = self._parked_batch
+                        self._parked_batch = None
+                    else:
+                        batch = self._make_batch()
+                        if not batch[0]:
+                            continue
+                        self._events[: len(batch[0])] = []
+                        body = batch[1]
+                        idempotency_key = str(uuid.uuid4())
+                        attempts_used = 0
                     self._in_flight = True
                     self._abort_send = False
-                self._send_batch(body)
+                self._send_batch(body, idempotency_key, attempts_used)
             except Exception:
                 with self._condition:
                     if not self._in_flight and self._events:
@@ -442,7 +636,12 @@ class Client:
                     self._in_flight = False
                     if self._stopped:
                         self._events.clear()
-                    if self._flush_requested and not self._events:
+                        self._parked_batch = None
+                        self._rate_limit_until = None
+                    if self._flush_requested and (
+                        (self._parked_batch is None and not self._events)
+                        or self._is_rate_limited_locked()
+                    ):
                         self._flush_requested = False
                     self._condition.notify_all()
 
@@ -495,31 +694,66 @@ class Client:
             finally:
                 error.close()
 
-    def _send_batch(self, body: str) -> None:
-        idempotency_key = str(uuid.uuid4())
-        for attempt in range(1, _MAX_ATTEMPTS + 1):
+    def _send_batch(self, body: str, idempotency_key: str, attempts_used: int = 0) -> None:
+        for attempt in range(attempts_used + 1, _MAX_ATTEMPTS + 1):
             with self._condition:
                 if self._stopped or self._abort_send:
                     return
             try:
                 status, headers = self._post(body, idempotency_key)
             except (urllib.error.URLError, OSError, TimeoutError):
+                with self._condition:
+                    if self._stopped or self._abort_send:
+                        return
                 if attempt < _MAX_ATTEMPTS:
                     self._sleep(self._retry_delay(attempt))
                     continue
                 self._diagnostic("batch dropped")
                 return
+            with self._condition:
+                if self._stopped or self._abort_send:
+                    return
             if status == 202:
                 return
             if status == 401:
                 with self._condition:
                     self._stopped = True
                     self._events.clear()
+                    self._parked_batch = None
+                    self._rate_limit_until = None
+                    self._condition.notify_all()
                 self._diagnostic("bad key")
                 return
-            if attempt < _MAX_ATTEMPTS and (status == 429 or status >= 500):
-                delay = self._retry_after(headers) if status == 429 else None
-                self._sleep(delay if delay is not None else self._retry_delay(attempt))
+            if status == 429:
+                delay = self._retry_after(headers, self._wall_now())
+                effective_delay = delay if delay is not None else self._retry_delay(attempt)
+                with self._condition:
+                    if self._stopped or self._abort_send:
+                        return
+                    if attempt == _MAX_ATTEMPTS:
+                        if effective_delay > 0:
+                            self._rate_limit_until = self._monotonic() + effective_delay
+                        self._condition.notify_all()
+                        drop = True
+                        park = False
+                    elif effective_delay > _MAX_INLINE_WAIT:
+                        self._parked_batch = (body, idempotency_key, attempt)
+                        self._rate_limit_until = self._monotonic() + effective_delay
+                        self._condition.notify_all()
+                        drop = False
+                        park = True
+                    else:
+                        drop = False
+                        park = False
+                if drop:
+                    self._diagnostic("batch dropped")
+                    return
+                if park:
+                    return
+                self._sleep(effective_delay)
+                continue
+            if attempt < _MAX_ATTEMPTS and status >= 500:
+                self._sleep(self._retry_delay(attempt))
                 continue
             self._diagnostic("batch dropped")
             return
@@ -528,29 +762,49 @@ class Client:
     def _retry_delay(attempt: int) -> float:
         return random.uniform(0, min(0.5 * 2 ** (attempt - 1), 30))
 
-    @staticmethod
-    def _sleep(delay: float) -> None:
-        time.sleep(delay)
+    def _sleep(self, delay: float) -> None:
+        if delay <= 0:
+            return
+        until = self._monotonic() + delay
+        with self._condition:
+            while not self._stopped and not self._abort_send:
+                remaining = until - self._monotonic()
+                if remaining <= 0:
+                    return
+                self._condition.wait(timeout=remaining)
 
     @staticmethod
-    def _retry_after(headers: Mapping[str, str]) -> float | None:
+    def _retry_after(
+        headers: Mapping[str, str], now: datetime | None = None
+    ) -> float | None:
         value = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
-        if value is None:
+        if not isinstance(value, str):
             return None
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.isascii() and raw.isdigit():
+            return float(min(int(raw), int(_MAX_RETRY_AFTER)))
+        match = _IMF_FIXDATE.fullmatch(raw)
+        if match is None:
+            return None
+        wkday, day, mon, year, hh, mm, ss = match.groups()
         try:
-            seconds = float(value)
-            return min(seconds, _MAX_RETRY_AFTER) if math.isfinite(seconds) and seconds >= 0 else None
+            parsed = datetime(
+                int(year),
+                _MONTHS[mon],
+                int(day),
+                int(hh),
+                int(mm),
+                int(ss),
+                tzinfo=timezone.utc,
+            )
         except ValueError:
-            try:
-                parsed = email.utils.parsedate_to_datetime(value)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                return min(
-                    max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds()),
-                    _MAX_RETRY_AFTER,
-                )
-            except (TypeError, ValueError, OverflowError):
-                return None
+            return None
+        if _WEEKDAYS[parsed.weekday()] != wkday:
+            return None
+        reference = now if now is not None else datetime.now(timezone.utc)
+        return min(max(0.0, (parsed - reference).total_seconds()), _MAX_RETRY_AFTER)
 
     def _diagnostic(self, message: str) -> None:
         if self._options.debug:

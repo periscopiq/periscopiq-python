@@ -25,7 +25,13 @@ Cloudflare `cf.country`.
 
 ## Install
 
-Not yet published to PyPI. Install from source:
+Install from PyPI:
+
+```sh
+pip install periscopiq
+```
+
+Or install from source:
 
 ```sh
 pip install git+https://github.com/periscopiq/periscopiq-python.git
@@ -41,7 +47,7 @@ created for your app; never put the key in browser/mobile code or logs.
 The code snippets in this README are drafts pending legal review.
 
 ```python
-from periscopiq import create_client
+from periscopiq import EventOptions, create_client
 
 analytics = create_client(
     app_id="app_YOUR_APP_ID",
@@ -51,6 +57,7 @@ analytics = create_client(
 
 analytics.event("job_completed")
 analytics.value("job_duration", 2.5)
+analytics.transition("onboarding", "signup", "welcome", EventOptions(step_index=2))
 analytics.flush()
 analytics.shutdown()
 ```
@@ -86,7 +93,9 @@ when the application needs to await delivery before a request or task ends. `opt
 buffered events; the application owns persisting its opt-out choice. `debug=True` suppresses
 network requests. Both wait methods accept an optional `timeout` in seconds; queued events are
 dropped if the deadline expires. The interpreter-exit hook uses a 10-second deadline. Redirects
-are not followed, `Retry-After` is capped at 60 seconds, and event params are snapshotted when
+are not followed, `Retry-After` is honored up to 24 hours (parking the batch without blocking
+`flush()` past 30 seconds, capping each batch at five total attempts, and still blocking later
+queued batches through a final-attempt `Retry-After` window), and event params are snapshotted when
 enqueued. A client created before a process fork restarts its sender in the child and discards the
 inherited event queue.
 
